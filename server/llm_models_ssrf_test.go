@@ -124,23 +124,6 @@ func TestLLMModelsRefusesLoopbackBeforeRequest(t *testing.T) {
 func TestLLMModelsDefaultOllamaAllowedWithoutSeam(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 
-	// 1. Caller-supplied DefaultOllamaBaseURL ("http://127.0.0.1:11434/v1") must
-	// still be refused with no test seams and no allow-list entry.
-	bare := &Server{}
-	supplied := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": agent.DefaultOllamaBaseURL,
-		"api_key":  "",
-	})
-	if supplied["ok"] != false {
-		t.Fatalf("caller-supplied %s must be refused, got %v", agent.DefaultOllamaBaseURL, supplied)
-	}
-	if errMsg, _ := supplied["error"].(string); !strings.Contains(errMsg, "not allowed") || strings.Contains(errMsg, "127.0.0.1") {
-		t.Fatalf("unexpected refusal for caller-supplied ollama URL: %q", errMsg)
-	}
-
-	// 2. Empty base_url with provider="ollama" uses the code-owned default and
-	// must NOT be refused by URL validation or dial control even with no test seam.
 	var ollamaHits atomic.Int32
 	fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ollamaHits.Add(1)
@@ -153,30 +136,65 @@ func TestLLMModelsDefaultOllamaAllowedWithoutSeam(t *testing.T) {
 	}))
 	t.Cleanup(fakeOllama.Close)
 
-	// Verify the production guard allows dialing only 127.0.0.1:11434 (not other loopback ports).
+	// Server with dial redirect so we can reach the fake Ollama over the guard.
 	s := &Server{}
 	s.modelDialContext = dialTestServerForHosts(
 		map[string]string{"127.0.0.1:11434": fakeOllama.Listener.Addr().String()},
 		(&net.Dialer{Control: newModelURLGuard(s).blockDial}).DialContext,
 	)
+
+	// 1. Empty base_url with provider="ollama" (the classic keyless default) must
+	// be allowed without an allow-list entry and without allowLoopbackModels.
 	resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
 		"provider": "ollama",
 		"base_url": "",
 		"api_key":  "",
 	})
-	if ollamaHits.Load() != 1 {
-		t.Fatalf("expected default ollama endpoint to be contacted once, got %d", ollamaHits.Load())
-	}
 	if resp["ok"] != true {
-		t.Fatalf("expected ok=true for default ollama without allowLoopbackModels, got %v", resp)
+		t.Fatalf("empty base_url ollama: expected ok=true, got %v", resp)
 	}
 	rawModels, _ := resp["models"].([]any)
 	if len(rawModels) != 1 || rawModels[0] != "llama3.2" {
-		t.Fatalf("unexpected models: %v", rawModels)
+		t.Fatalf("empty base_url ollama: unexpected models: %v", rawModels)
 	}
 
-	// Also verify a completely bare Server (zero seams at all) does not refuse
-	// {"provider":"ollama","base_url":""} at validation or dial Control.
+	// 2. An explicit URL that normalizes to the default (http://127.0.0.1:11434
+	// or http://127.0.0.1:11434/v1) must also be allowed; treating it differently
+	// from an empty base_url causes "Test Connection passes, List Models fails" for
+	// profiles saved with an explicit default address.
+	for _, explicitURL := range []string{
+		agent.DefaultOllamaBaseURL,          // "http://127.0.0.1:11434/v1"
+		"http://127.0.0.1:11434",            // without /v1 suffix
+		"http://127.0.0.1:11434/v1/chat/completions", // pasted full endpoint
+	} {
+		ollamaHits.Store(0)
+		resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
+			"provider": "ollama",
+			"base_url": explicitURL,
+			"api_key":  "",
+		})
+		if resp["ok"] != true {
+			t.Fatalf("explicit default URL %q must be allowed like empty base_url, got %v", explicitURL, resp)
+		}
+	}
+
+	// 3. A non-default loopback port (e.g. 127.0.0.1:12345) must still be refused
+	// (no ARTEX_LLM_PRIVATE_ENDPOINTS and not the code-owned default port).
+	bare := &Server{}
+	otherPort := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
+		"provider": "ollama",
+		"base_url": "http://127.0.0.1:12345",
+		"api_key":  "",
+	})
+	if otherPort["ok"] != false {
+		t.Fatalf("non-default loopback port must be refused, got %v", otherPort)
+	}
+	if errMsg, _ := otherPort["error"].(string); !strings.Contains(errMsg, "not allowed") || strings.Contains(errMsg, "127.0.0.1") {
+		t.Fatalf("unexpected error for non-default loopback port: %q", errMsg)
+	}
+
+	// 4. Bare server (zero seams) must not refuse {"provider":"ollama","base_url":""}
+	// at URL-validation or dial-control stage.
 	bareResp := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
 		"provider": "ollama",
 		"base_url": "",
