@@ -2626,7 +2626,14 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	rawBaseURL := strings.TrimSpace(req.BaseURL)
 	baseURL := strings.TrimRight(rawBaseURL, "/")
-	defaultOllama := provider == "ollama" && rawBaseURL == ""
+	// defaultOllama: provider is Ollama and the target is the built-in localhost
+	// default. Covers both an empty base_url and an explicit URL that resolves to
+	// the same address (e.g. "http://127.0.0.1:11434" saved by an earlier profile
+	// form submit). The blank and explicit-default cases are functionally identical;
+	// treating them differently caused "Test Connection" to pass while "List Models"
+	// failed for the same profile.
+	defaultOllama := provider == "ollama" && (rawBaseURL == "" ||
+		agent.ConfigFrom("ollama", "", rawBaseURL, "", "").BaseURL == agent.DefaultOllamaBaseURL)
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
